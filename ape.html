@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Ape Arms — Red Block Edition</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#87c9df;color:white;font:600 15px system-ui,sans-serif;touch-action:none}
+canvas{display:block}
+#help{position:fixed;z-index:5;top:env(safe-area-inset-top,8px);left:0;right:0;text-align:center;padding:9px 12px;text-shadow:0 2px 4px #000;pointer-events:none;line-height:1.45}
+#rip,#vr{position:fixed;z-index:20;bottom:calc(18px + env(safe-area-inset-bottom,0px));border:2px solid white;border-radius:12px;padding:13px 20px;font:800 17px system-ui;box-shadow:0 3px 12px #0006;pointer-events:auto}
+#rip{left:50%;transform:translateX(-50%);background:#bd1427;color:white;display:none}
+#vr{right:12px;background:#202b35;color:white}
+#status{position:fixed;z-index:6;left:50%;top:92px;transform:translateX(-50%);padding:6px 12px;border-radius:8px;background:#0008;text-align:center;pointer-events:none}
+#color{position:fixed;z-index:10;left:10px;bottom:calc(18px + env(safe-area-inset-bottom,0px));font-size:12px;text-shadow:0 1px 3px #000}
+button{cursor:pointer}
+</style>
+</head>
+<body>
+<div id="help">PC: WASD to move · Mouse to look · Space to jump · R to rip<br>VR: Grab the block with both triggers or grips, then pull your hands apart · Left stick to move</div>
+<div id="status">Find the red block</div>
+<label id="color">Splatter color <input id="goo" type="color" value="#b51e35"></label>
+<button id="rip">RIP IT APART</button>
+<button id="vr">ENTER VR</button>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+'use strict';
+(() => {
+const statusEl=document.getElementById('status');
+const ripButton=document.getElementById('rip');
+const vrButton=document.getElementById('vr');
+const say=t=>statusEl.textContent=t;
+if(!window.THREE){say('Three.js did not load. Check your internet connection and reload.');return;}
+
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.outputEncoding=THREE.sRGBEncoding;
+renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x87c9df);
+scene.fog=new THREE.Fog(0x87c9df,35,90);
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,.05,150);
+const rig=new THREE.Group();
+scene.add(rig);
+rig.add(camera);
+camera.position.set(0,1.6,0);
+
+scene.add(new THREE.HemisphereLight(0xffffff,0x526044,1.25));
+const sun=new THREE.DirectionalLight(0xffffff,1.1);
+sun.position.set(-7,14,8);scene.add(sun);
+const mat=c=>new THREE.MeshStandardMaterial({color:c,roughness:.82});
+const floor=new THREE.Mesh(new THREE.PlaneGeometry(100,100),mat(0x548b45));
+floor.rotation.x=-Math.PI/2;floor.position.y=-.03;scene.add(floor);
+const grid=new THREE.GridHelper(100,50,0x719b59,0x719b59);grid.position.y=-.02;scene.add(grid);
+
+// A few simple trees make the space readable without adding collision bugs.
+for(let i=0;i<26;i++){
+ const a=i/26*Math.PI*2,r=22+(i%4)*2,x=Math.cos(a)*r,z=Math.sin(a)*r;
+ const trunk=new THREE.Mesh(new THREE.CylinderGeometry(.22,.32,4,7),mat(0x684326));
+ trunk.position.set(x,2,z);scene.add(trunk);
+ const crown=new THREE.Mesh(new THREE.SphereGeometry(1.6,8,7),mat(0x36753b));
+ crown.position.set(x,4.7,z);crown.scale.set(1.2,1,.95);scene.add(crown);
+}
+
+let block=null,halves=[],particles=[],ripCooldown=0;
+const targetPosition=new THREE.Vector3(0,1.05,-4.5);
+const clock=new THREE.Clock();
+const keys=Object.create(null);
+let yaw=0,pitch=0,verticalVelocity=0,onGround=true;
+let pointerLocked=false;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+
+function makeBlock(){
+ if(block)scene.remove(block);
+ block=new THREE.Group();
+ block.position.copy(targetPosition);
+ const red=mat(0xd92536),dark=mat(0x721323),edge=mat(0xf15b63);
+ for(const side of [-1,1]){
+  const half=new THREE.Group();
+  half.position.x=side*.355;
+  const body=new THREE.Mesh(new THREE.BoxGeometry(.69,1.35,.72),red);
+  half.add(body);
+  // Contrasting seam surface and simple stylized inner struts.
+  const inner=new THREE.Mesh(new THREE.BoxGeometry(.025,1.25,.62),dark);
+  inner.position.x=-side*.345;half.add(inner);
+  for(let j=0;j<4;j++){
+   const tendon=new THREE.Mesh(new THREE.CapsuleGeometry(.025,.18,3,6),edge);
+   tendon.position.set(-side*.37,-.48+j*.32,(j%2?-.16:.16));
+   tendon.rotation.z=(j%2?.3:-.3);half.add(tendon);
+  }
+  block.add(half);halves.push({mesh:half,side,velocity:new THREE.Vector3(),active:false});
+ }
+ scene.add(block);
+}
+makeBlock();
+
+function getHeadPosition(){
+ const p=new THREE.Vector3();camera.getWorldPosition(p);return p;
+}
+function nearBlock(){
+ const p=getHeadPosition();
+ return Math.hypot(targetPosition.x-p.x,targetPosition.z-p.z)<7.2;
+}
+function spawnParticles(origin){
+ const color=document.getElementById('goo').value;
+ for(let i=0;i<48;i++){
+  const m=new THREE.Mesh(new THREE.SphereGeometry(i%5===0?.045:.022,7,6),
+    new THREE.MeshStandardMaterial({color:i%5===0?0x6b1020:color,roughness:.65}));
+  m.position.copy(origin).add(new THREE.Vector3((Math.random()-.5)*.3,(Math.random()-.5)*.35,(Math.random()-.5)*.3));
+  scene.add(m);
+  particles.push({mesh:m,velocity:new THREE.Vector3((Math.random()-.5)*5,1+Math.random()*5,(Math.random()-.5)*5),life:2.8+Math.random()*1.5});
+ }
+}
+function ripBlock(){
+ if(!block||ripCooldown>0||!nearBlock())return;
+ ripCooldown=1.1;
+ const origin=block.position.clone();
+ scene.remove(block);block=null;
+ spawnParticles(origin);
+ halves.forEach(h=>{
+  h.active=true;
+  h.mesh.position.copy(origin);
+  h.mesh.position.x+=h.side*.34;
+  h.velocity.set(h.side*(2.3+Math.random()),2.2+Math.random()*1.6,(Math.random()-.5)*1.5);
+  scene.add(h.mesh);
+ });
+ say('RIPPED! The block will respawn shortly.');
+ setTimeout(()=>{
+  halves.forEach(h=>{scene.remove(h.mesh);h.active=false;});
+  halves=[];
+  makeBlock();
+  say('Grab the red block and pull it apart');
+ },3500);
+}
+ripButton.addEventListener('click',e=>{e.preventDefault();ripBlock();});
+addEventListener('keydown',e=>{
+ keys[e.key.toLowerCase()]=true;
+ if(e.code==='Space')e.preventDefault();
+ if(e.key.toLowerCase()==='r')ripBlock();
+});
+addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+renderer.domElement.addEventListener('click',()=>{
+ if(!renderer.xr.isPresenting&&renderer.domElement.requestPointerLock)renderer.domElement.requestPointerLock();
+});
+document.addEventListener('pointerlockchange',()=>{pointerLocked=document.pointerLockElement===renderer.domElement;});
+document.addEventListener('mousemove',e=>{
+ if(pointerLocked&&!renderer.xr.isPresenting){
+  yaw-=e.movementX*.0022;
+  pitch=clamp(pitch-e.movementY*.0022,-1.25,1.25);
+ }
+});
+addEventListener('resize',()=>{
+ camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
+ renderer.setSize(innerWidth,innerHeight);
+});
+
+// XR controllers: standard select (trigger) and squeeze (grip) events, plus gamepad polling fallback.
+const hands=[0,1].map(i=>{
+ const controller=renderer.xr.getController(i);
+ scene.add(controller);
+ const visual=new THREE.Mesh(new THREE.SphereGeometry(.075,12,10),mat(i===0?0x3d73e8:0x36b86c));
+ controller.add(visual);
+ const h={controller,source:null,held:false,near:false};
+ controller.addEventListener('connected',e=>{h.source=e.data;});
+ controller.addEventListener('disconnected',()=>{h.source=null;h.held=false;h.near=false;});
+ controller.addEventListener('selectstart',()=>h.held=true);
+ controller.addEventListener('squeezestart',()=>h.held=true);
+ controller.addEventListener('selectend',()=>h.held=false);
+ controller.addEventListener('squeezeend',()=>h.held=false);
+ return h;
+});
+let bothStartGap=null;
+function controllerWorldPos(h){const p=new THREE.Vector3();h.controller.getWorldPosition(p);return p;}
+function isHeld(h){
+ const buttons=h.source&&h.source.gamepad&&h.source.gamepad.buttons;
+ return h.held||!!(buttons&&((buttons[0]&&buttons[0].pressed)||(buttons[1]&&buttons[1].pressed)));
+}
+function updateVRGrab(){
+ if(!renderer.xr.isPresenting||!block){bothStartGap=null;return;}
+ const center=block.position;
+ const holding=[];
+ for(const h of hands){
+  if(!h.source)continue;
+  const p=controllerWorldPos(h);
+  const inRange=p.distanceTo(center)<1.45;
+  if(isHeld(h)&&inRange)holding.push(p);
+ }
+ if(holding.length===2){
+  const gap=holding[0].distanceTo(holding[1]);
+  if(bothStartGap===null)bothStartGap=gap;
+  if(gap>bothStartGap+.38){bothStartGap=null;ripBlock();}
+ }else bothStartGap=null;
+}
+function updateVRMovement(dt){
+ const left=hands.find(h=>h.source&&h.source.handedness==='left')||hands[0];
+ const gp=left.source&&left.source.gamepad;
+ if(gp&&gp.axes&&gp.axes.length>=2){
+  let x=gp.axes.length>=4?gp.axes[2]:gp.axes[0];
+  let y=gp.axes.length>=4?gp.axes[3]:gp.axes[1];
+  if(Math.hypot(x||0,y||0)>.16){
+   const forward=new THREE.Vector3(-Math.sin(yaw),0,-Math.cos(yaw));
+   const right=new THREE.Vector3(Math.cos(yaw),0,-Math.sin(yaw));
+   rig.position.addScaledVector(forward,-y*3.2*dt);
+   rig.position.addScaledVector(right,(x||0)*3.2*dt);
+  }
+ }
+ rig.position.x=clamp(rig.position.x,-30,30);
+ rig.position.z=clamp(rig.position.z,-30,30);
+ // Do not apply a fake camera-height offset: local-floor tracking supplies real floor height.
+}
+
+let vrStarting=false;
+vrButton.addEventListener('click',async()=>{
+ if(vrStarting)return;
+ const activeSession=renderer.xr.getSession();
+ if(activeSession){await activeSession.end();return;}
+ if(!navigator.xr){say('WebXR is unavailable. Open this page in your Quest browser over HTTPS.');return;}
+ vrStarting=true;say('Starting VR…');
+ try{
+  renderer.xr.setReferenceSpaceType('local-floor');
+  const session=await navigator.xr.requestSession('immersive-vr',{
+   optionalFeatures:['local-floor','bounded-floor','dom-overlay'],
+   domOverlay:{root:document.body}
+  });
+  await renderer.xr.setSession(session);
+  camera.position.set(0,0,0);
+  camera.rotation.set(0,0,0);
+  vrButton.textContent='EXIT VR';
+  session.addEventListener('end',()=>{
+   vrButton.textContent='ENTER VR';
+   rig.position.y=0;
+   hands.forEach(h=>{h.source=null;h.held=false;});
+   bothStartGap=null;
+   say('VR ended');
+  });
+  say('VR ready — grab the block with both controllers and pull apart');
+ }catch(err){say('Could not enter VR: '+(err&&err.message?err.message:'check headset permissions'));}
+ finally{vrStarting=false;}
+});
+renderer.xr.addEventListener('sessionend',()=>{vrButton.textContent='ENTER VR';});
+
+
+function updateDesktop(dt){
+ const forward=(keys.w?1:0)-(keys.s?1:0);
+ const sideways=(keys.d?1:0)-(keys.a?1:0);
+ const speed=5.2*dt;
+ rig.position.x+=(-Math.sin(yaw)*forward+Math.cos(yaw)*sideways)*speed;
+ rig.position.z+=(-Math.cos(yaw)*forward-Math.sin(yaw)*sideways)*speed;
+ if(keys[' ']&&onGround){verticalVelocity=5.2;onGround=false;}
+ verticalVelocity-=12*dt;
+ rig.position.y+=verticalVelocity*dt;
+ if(rig.position.y<=0){rig.position.y=0;verticalVelocity=0;onGround=true;}
+ rig.position.x=clamp(rig.position.x,-30,30);rig.position.z=clamp(rig.position.z,-30,30);
+ camera.position.set(0,1.6,0);
+ camera.rotation.order='YXZ';camera.rotation.set(pitch,yaw,0);
+}
+function updateEffects(dt){
+ halves.forEach(h=>{
+  if(!h.active)return;
+  h.velocity.y-=9.8*dt;
+  h.mesh.position.addScaledVector(h.velocity,dt);
+  h.mesh.rotation.z+=h.side*dt*1.4;
+  if(h.mesh.position.y<.68){h.mesh.position.y=.68;h.velocity.y=Math.max(0,-h.velocity.y*.18);h.velocity.x*=.78;h.velocity.z*=.78;}
+ });
+ particles=particles.filter(p=>{
+  p.velocity.y-=9.8*dt;p.mesh.position.addScaledVector(p.velocity,dt);
+  if(p.mesh.position.y<.035){p.mesh.position.y=.035;p.velocity.set(0,0,0);p.mesh.scale.set(1.5,.15,1.5);}
+  if((p.life-=dt)<=0){scene.remove(p.mesh);p.mesh.geometry.dispose();p.mesh.material.dispose();return false;}
+  return true;
+ });
+}
+let last=performance.now();
+renderer.setAnimationLoop(now=>{
+ const dt=Math.min(.04,Math.max(.001,(now-last)/1000));last=now;
+ if(renderer.xr.isPresenting){updateVRMovement(dt);updateVRGrab();}
+ else updateDesktop(dt);
+ updateEffects(dt);
+ if(ripCooldown>0)ripCooldown=Math.max(0,ripCooldown-dt);
+ const near=nearBlock();
+ ripButton.style.display=near&&block?'block':'none';
+ if(block&&near&&statusEl.textContent!=='Grab the red block and pull it apart')say('Press R or use RIP IT APART');
+ renderer.render(scene,camera);
+});
+})();
+</script>
+</body>
+</html>
